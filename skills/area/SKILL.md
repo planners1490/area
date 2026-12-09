@@ -22,8 +22,10 @@ The 5 verification pillars:
 1. **Stealth (`stealth`)**: Symbol leaks (`nm`/`readelf`), plaintext obfuscator/VM hints, compiler/toolchain fingerprints (`/rustc/`, `.llvm.`, `RUST_BACKTRACE`), build-host paths (`/Users/...`, `/home/...`), code section size, and Shannon entropy.
 2. **Disassembly Hardening (`disasm`)**: Real machine-code inspection (`llvm-objdump`/`objdump`/`otool`) for LLVM `-O3` constant-folding regressions (`mov/movk -> eor`, `movabs -> xor`), `std::hint::black_box` stack-spill bloat (`str [sp, #imm] + add sp, #imm`), MBA (Mixed Boolean-Arithmetic) survival density, indirect dispatch counts, and patchable branch-and-exit anti-debug checks.
 3. **Binding & Portability (`binding`)**: Code signing, Hardened Runtime (`runtime`) / ELF `NX` & `RELRO`, Gatekeeper quarantine (`xattr`), and accidental single-host hardware lock detection (e.g., Apple Secure Enclave `rk1`/`dacl` blobs without a portable envelope).
-4. **Differential Verification (`diff`)**: Semantic equivalence verification (stdout & exit codes across test vectors) and size/latency overhead comparison between an unprotected baseline and the protected binary.
+4. **Differential Verification (`diff`)**: Strict byte-for-byte semantic equivalence verification (`returncode`, raw `stdout`, and raw `stderr` by default; optional `--ignore-stderr` / `--strip-whitespace`) plus size/latency overhead comparison between an unprotected baseline and the protected binary.
 5. **Truth-vs-Claims (`claims`)**: Cross-checks `README.md`, landing pages, and release notes against actual binary audit results to catch exaggerated `"Zero-Key"` or `"0 leaks"` claims and cross-document benchmark drift.
+
+> **Fail-Closed Grading Guarantee (`v1.0.1`)**: Non-binary, empty, zero-filled, or un-disassemblable files always receive `CRITICAL` (`Grade F`). If a required host tool (e.g., disassembler or symbol reader) is unavailable and a core pillar is skipped, `AREA` reports `INCOMPLETE` rather than awarding a passing grade (`A`–`D`).
 
 ## Dependencies
 

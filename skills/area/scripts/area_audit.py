@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import json
 import math
 import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -31,7 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 # Default stealth detection patterns (universal across C/C++/Rust/Swift/Go/VMs)
 OBFUSCATOR_HINT_PATTERNS = [
@@ -134,6 +136,61 @@ def run_cmd(cmd: List[str], timeout: int = 60) -> Tuple[Optional[int], str, str,
         return None, "", "", f"command timed out after {timeout}s: {' '.join(cmd)}"
     except Exception as exc:  # noqa: BLE001
         return None, "", "", f"execution error: {exc}"
+
+
+def run_cmd_bytes(
+    cmd: List[str],
+    stdin_bytes: Optional[bytes] = None,
+    timeout: int = 60,
+) -> Tuple[Optional[int], bytes, bytes, Optional[str]]:
+    """Run an external command capturing exact raw stdout/stderr bytes."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=stdin_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout, proc.stderr, None
+    except FileNotFoundError:
+        return None, b"", b"", f"executable not found: {cmd[0]}"
+    except PermissionError as exc:
+        return None, b"", b"", f"permission denied: {exc}"
+    except OSError as exc:
+        return None, b"", b"", f"OS execution error: {exc}"
+    except subprocess.TimeoutExpired:
+        return None, b"", b"", f"command timed out after {timeout}s: {' '.join(cmd)}"
+    except Exception as exc:  # noqa: BLE001
+        return None, b"", b"", f"execution error: {exc}"
+
+
+def inspect_binary_format(raw: bytes, binary_path: Path) -> Dict[str, Any]:
+    """Identify native executable binary format directly from magic bytes."""
+    size = len(raw)
+    exec_bit = os.access(binary_path, os.X_OK)
+    if size == 0:
+        return {"format": "empty", "is_native_binary": False, "executable_bit": exec_bit, "detail": "0-byte empty file"}
+    if not any(raw):
+        return {"format": "zero_filled", "is_native_binary": False, "executable_bit": exec_bit, "detail": f"All-zero non-executable file ({size} bytes)"}
+
+    head4 = raw[:4]
+    if head4 == b"\x7fELF":
+        return {"format": "elf", "is_native_binary": True, "executable_bit": exec_bit, "detail": "ELF binary"}
+    if head4 in (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe"):
+        return {"format": "mach-o", "is_native_binary": True, "executable_bit": exec_bit, "detail": "Mach-O binary"}
+    if head4 in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca") and size >= 8:
+        nfat = struct.unpack(">I" if head4[0] == 0xCA else "<I", raw[4:8])[0]
+        if 1 <= nfat <= 16:
+            return {"format": "mach-o-fat", "is_native_binary": True, "executable_bit": exec_bit, "detail": f"Universal Mach-O ({nfat} slices)"}
+    if raw[:2] == b"MZ" and size >= 64:
+        pe_off = struct.unpack("<I", raw[0x3C:0x40])[0]
+        if pe_off + 4 <= size and raw[pe_off : pe_off + 4] == b"PE\x00\x00":
+            return {"format": "pe", "is_native_binary": True, "executable_bit": exec_bit, "detail": "PE/COFF binary"}
+    if head4 == b"\x00asm":
+        return {"format": "wasm", "is_native_binary": False, "executable_bit": exec_bit, "detail": "WebAssembly module (not a native CPU executable)"}
+
+    return {"format": "unknown", "is_native_binary": False, "executable_bit": exec_bit, "detail": "Unrecognized or non-binary file header"}
 
 
 def find_tool(candidates: List[str]) -> Optional[str]:
@@ -265,6 +322,7 @@ def parse_section_sizes(binary_path: Path) -> Dict[str, Any]:
 def audit_stealth(binary_path: Path, extra_patterns: List[str]) -> Dict[str, Any]:
     raw = binary_path.read_bytes()
     file_size = len(raw)
+    fmt_info = inspect_binary_format(raw, binary_path)
     overall_entropy = round(shannon_entropy(raw), 4)
     blk_entropy = block_entropy_stats(raw)
     sec_info = parse_section_sizes(binary_path)
@@ -363,6 +421,13 @@ def audit_stealth(binary_path: Path, extra_patterns: List[str]) -> Dict[str, Any
             custom_hits.append(s[:160])
 
     findings: List[Dict[str, Any]] = []
+    if not fmt_info["is_native_binary"]:
+        findings.append({
+            "severity": "CRITICAL",
+            "category": "stealth.invalid_binary_format",
+            "message": f"Target is not a valid native executable binary ({fmt_info['format']}: {fmt_info['detail']}).",
+            "remediation": "Provide a valid compiled Mach-O, ELF, or PE executable/library.",
+        })
     if leaked_syms:
         findings.append({
             "severity": "HIGH",
@@ -398,7 +463,14 @@ def audit_stealth(binary_path: Path, extra_patterns: List[str]) -> Dict[str, Any
             "message": f"Matched {len(custom_hits)} user-specified sensitive pattern(s) in binary strings.",
             "remediation": "Encrypt, obfuscate, or scrub all custom secret strings before release.",
         })
-    if overall_entropy < 5.5:
+    if overall_entropy < 1.0:
+        findings.append({
+            "severity": "HIGH",
+            "category": "stealth.degenerate_entropy",
+            "message": f"Binary Shannon entropy is degenerate ({overall_entropy} bits/byte), consistent with an empty, zero-filled, or trivial dummy file.",
+            "remediation": "Verify that the target is a real compiled executable rather than a blank or corrupted artifact.",
+        })
+    elif overall_entropy < 5.5:
         findings.append({
             "severity": "INFO",
             "category": "stealth.entropy",
@@ -408,6 +480,7 @@ def audit_stealth(binary_path: Path, extra_patterns: List[str]) -> Dict[str, Any
 
     return {
         "binary": str(binary_path),
+        "binary_format": fmt_info,
         "file_size_bytes": file_size,
         "overall_shannon_entropy": overall_entropy,
         "block_entropy": blk_entropy,
@@ -428,8 +501,8 @@ def audit_stealth(binary_path: Path, extra_patterns: List[str]) -> Dict[str, Any
     }
 
 
-def disassemble_binary(binary_path: Path, max_insns: int) -> Tuple[Optional[str], str, List[str], bool, Optional[str]]:
-    """Disassemble binary with platform fallback. Returns (tool_used, arch, insn_lines, truncated, err)."""
+def disassemble_binary(binary_path: Path, max_insns: int) -> Tuple[Optional[str], str, List[str], bool, Optional[str], int]:
+    """Disassemble binary with platform fallback. Returns (tool_used, arch, insn_lines, truncated, err, tools_available)."""
     candidates: List[Tuple[str, List[str]]] = []
     llvm_od = find_tool(["llvm-objdump"])
     od = find_tool(["objdump"])
@@ -442,7 +515,7 @@ def disassemble_binary(binary_path: Path, max_insns: int) -> Tuple[Optional[str]
         candidates.append(("otool -tV", [otool, "-tV", str(binary_path)]))
 
     if not candidates:
-        return None, "unknown", [], False, "No disassembler found (tried llvm-objdump, objdump, otool)."
+        return None, "unknown", [], False, "No disassembler found (tried llvm-objdump, objdump, otool).", 0
 
     last_err = None
     for label, cmd in candidates:
@@ -493,10 +566,10 @@ def disassemble_binary(binary_path: Path, max_insns: int) -> Tuple[Optional[str]
                     arch = "arm64"
                 elif any(k in sample for k in ("movq", "movabs", "%rsp", "rsp")):
                     arch = "x86_64"
-            return label, arch, lines, truncated, None
+            return label, arch, lines, truncated, None, len(candidates)
         last_err = f"{label} produced 0 disassembled instructions"
 
-    return None, "unknown", [], False, last_err or "Disassembly failed"
+    return None, "unknown", [], False, last_err or "Disassembly failed", len(candidates)
 
 
 def parse_insn(line: str, arch: str) -> Tuple[str, str, str]:
@@ -518,25 +591,79 @@ def parse_insn(line: str, arch: str) -> Tuple[str, str, str]:
 
 
 def audit_disasm(binary_path: Path, max_insns: int) -> Dict[str, Any]:
-    tool_used, arch, raw_lines, truncated, err = disassemble_binary(binary_path, max_insns)
-    if not tool_used:
+    raw = binary_path.read_bytes()
+    fmt_info = inspect_binary_format(raw, binary_path)
+    if not fmt_info["is_native_binary"]:
         return {
             "binary": str(binary_path),
-            "status": "SKIP",
+            "binary_format": fmt_info,
+            "status": "FAIL",
+            "tool": None,
+            "arch": "unknown",
+            "scanned_instructions": 0,
+            "error": f"Target is not a valid native binary ({fmt_info['format']}: {fmt_info['detail']}).",
+            "findings": [{
+                "severity": "CRITICAL",
+                "category": "disasm.invalid_binary_format",
+                "message": f"Cannot disassemble non-binary or degenerate target ({fmt_info['format']}: {fmt_info['detail']}).",
+                "remediation": "Supply a valid compiled Mach-O, ELF, or PE executable/library.",
+            }],
+        }
+
+    tool_used, arch, raw_lines, truncated, err, tools_avail = disassemble_binary(binary_path, max_insns)
+    if not tool_used:
+        if tools_avail == 0:
+            return {
+                "binary": str(binary_path),
+                "binary_format": fmt_info,
+                "status": "SKIP",
+                "incomplete": True,
+                "tool": None,
+                "arch": arch,
+                "scanned_instructions": 0,
+                "error": err,
+                "findings": [{
+                    "severity": "MEDIUM",
+                    "category": "disasm.tool_unavailable",
+                    "message": f"Disassembly audit skipped because no disassembler tool is installed: {err}",
+                    "remediation": "Install `llvm-objdump` / `objdump` (Xcode CLT or binutils) so disassembly verification can complete.",
+                }],
+            }
+        return {
+            "binary": str(binary_path),
+            "binary_format": fmt_info,
+            "status": "FAIL",
             "tool": None,
             "arch": arch,
+            "scanned_instructions": 0,
             "error": err,
             "findings": [{
-                "severity": "INFO",
-                "category": "disasm.skipped",
-                "message": f"Disassembly audit skipped: {err}",
-                "remediation": "Install `llvm-objdump` / `objdump` (Xcode CLT or binutils) to enable disassembly verification.",
+                "severity": "CRITICAL",
+                "category": "disasm.no_instructions_decoded",
+                "message": f"Disassembler ran on target binary but decoded 0 instructions ({err}). Binary may be corrupted, malformed, or unsupported.",
+                "remediation": "Verify binary integrity and architecture support before trusting hardening claims.",
             }],
         }
 
     parsed = [parse_insn(ln, arch) for ln in raw_lines]
     parsed = [p for p in parsed if p[1]]
     n = len(parsed)
+    if n == 0:
+        return {
+            "binary": str(binary_path),
+            "binary_format": fmt_info,
+            "status": "FAIL",
+            "tool": tool_used,
+            "arch": arch,
+            "scanned_instructions": 0,
+            "error": f"{tool_used} output contained 0 parseable instructions.",
+            "findings": [{
+                "severity": "CRITICAL",
+                "category": "disasm.no_instructions_parsed",
+                "message": f"Disassembler ({tool_used}) returned 0 parseable instructions.",
+                "remediation": "Inspect disassembler output format and verify the target contains executable code sections.",
+            }],
+        }
 
     bool_ops = {"and", "ands", "orr", "eor", "bic", "bics", "orn", "eon", "mvn", "xor", "or", "not", "andq", "orq", "xorq", "notq"}
     arith_ops = {"add", "adds", "sub", "subs", "mul", "madd", "msub", "neg", "adc", "sbc", "addq", "subq", "imul", "imulq", "lea", "leaq"}
@@ -913,6 +1040,8 @@ def audit_diff(
     protected: Path,
     cases_path: Path,
     iters: int,
+    ignore_stderr: bool = False,
+    strip_whitespace: bool = False,
 ) -> Dict[str, Any]:
     cases = json.loads(cases_path.read_text(encoding="utf-8"))
     if not isinstance(cases, list) or not cases:
@@ -922,33 +1051,66 @@ def audit_diff(
     results: List[Dict[str, Any]] = []
     mismatches = 0
 
+    def norm(b: bytes) -> bytes:
+        return b.strip() if strip_whitespace else b
+
     for idx, case in enumerate(cases):
         name = str(case.get("name", f"case_{idx}"))
         args = [str(a) for a in case.get("args", [])]
-        rc_u, out_u, err_u, e_u = run_cmd([str(unprotected)] + args, timeout=30)
-        rc_p, out_p, err_p, e_p = run_cmd([str(protected)] + args, timeout=30)
+        stdin_raw = case.get("stdin")
+        stdin_bytes = stdin_raw.encode("utf-8") if isinstance(stdin_raw, str) else None
 
-        matched = (e_u is None) and (e_p is None) and (rc_u == rc_p) and (out_u.strip() == out_p.strip())
+        rc_u, out_u, err_u, e_u = run_cmd_bytes([str(unprotected)] + args, stdin_bytes=stdin_bytes, timeout=30)
+        rc_p, out_p, err_p, e_p = run_cmd_bytes([str(protected)] + args, stdin_bytes=stdin_bytes, timeout=30)
+
+        rc_match = (e_u is None) and (e_p is None) and (rc_u == rc_p)
+        stdout_match = (e_u is None) and (e_p is None) and (norm(out_u) == norm(out_p))
+        stderr_match = True if ignore_stderr else ((e_u is None) and (e_p is None) and (norm(err_u) == norm(err_p)))
+        matched = (e_u is None) and (e_p is None) and rc_match and stdout_match and stderr_match
+
         if not matched:
             mismatches += 1
         results.append({
             "name": name,
             "args": args,
             "matched": matched,
-            "unprotected": {"rc": rc_u, "stdout": out_u.strip()[:200], "stderr": err_u.strip()[:200], "error": e_u},
-            "protected": {"rc": rc_p, "stdout": out_p.strip()[:200], "stderr": err_p.strip()[:200], "error": e_p},
+            "rc_match": rc_match,
+            "stdout_match": stdout_match,
+            "stderr_match": stderr_match,
+            "unprotected": {
+                "rc": rc_u,
+                "stdout_len": len(out_u),
+                "stdout_sha256": hashlib.sha256(out_u).hexdigest()[:16],
+                "stdout_preview": out_u[:200].decode("utf-8", errors="replace"),
+                "stderr_len": len(err_u),
+                "stderr_sha256": hashlib.sha256(err_u).hexdigest()[:16],
+                "stderr_preview": err_u[:200].decode("utf-8", errors="replace"),
+                "error": e_u,
+            },
+            "protected": {
+                "rc": rc_p,
+                "stdout_len": len(out_p),
+                "stdout_sha256": hashlib.sha256(out_p).hexdigest()[:16],
+                "stdout_preview": out_p[:200].decode("utf-8", errors="replace"),
+                "stderr_len": len(err_p),
+                "stderr_sha256": hashlib.sha256(err_p).hexdigest()[:16],
+                "stderr_preview": err_p[:200].decode("utf-8", errors="replace"),
+                "error": e_p,
+            },
         })
 
     # Wall-clock latency benchmark on case 0
     bench_args = [str(a) for a in cases[0].get("args", [])]
+    bench_stdin_raw = cases[0].get("stdin")
+    bench_stdin = bench_stdin_raw.encode("utf-8") if isinstance(bench_stdin_raw, str) else None
     t0 = time.perf_counter()
     for _ in range(iters):
-        run_cmd([str(unprotected)] + bench_args, timeout=30)
+        run_cmd_bytes([str(unprotected)] + bench_args, stdin_bytes=bench_stdin, timeout=30)
     u_ms = ((time.perf_counter() - t0) * 1000.0) / max(1, iters)
 
     t1 = time.perf_counter()
     for _ in range(iters):
-        run_cmd([str(protected)] + bench_args, timeout=30)
+        run_cmd_bytes([str(protected)] + bench_args, stdin_bytes=bench_stdin, timeout=30)
     p_ms = ((time.perf_counter() - t1) * 1000.0) / max(1, iters)
 
     u_size = unprotected.stat().st_size
@@ -958,13 +1120,17 @@ def audit_diff(
         findings.append({
             "severity": "CRITICAL",
             "category": "diff.semantic_mismatch",
-            "message": f"{mismatches}/{len(cases)} differential test case(s) produced divergent outputs or exit codes between unprotected and protected binaries.",
-            "remediation": "Inspect the failing test case in `cases_results`; check entry-point symbol resolution, integer width/sign extension, or corrupted key derivation.",
+            "message": f"{mismatches}/{len(cases)} differential test case(s) diverged in exit code, raw stdout, or raw stderr between unprotected and protected binaries.",
+            "remediation": "Inspect `rc_match`, `stdout_match`, and `stderr_match` in `cases_results`; check entry-point resolution, whitespace/error streams, integer width, or key derivation.",
         })
 
     return {
         "unprotected": str(unprotected),
         "protected": str(protected),
+        "strict_mode": {
+            "byte_exact_stdout": not strip_whitespace,
+            "byte_exact_stderr": not ignore_stderr,
+        },
         "total_cases": len(cases),
         "mismatches": mismatches,
         "all_matched": mismatches == 0,
@@ -1089,13 +1255,19 @@ def audit_claims(audit_data: Dict[str, Any], doc_paths: List[Path]) -> Dict[str,
     }
 
 
-def compute_grade(findings: List[Dict[str, Any]]) -> Tuple[str, Dict[str, int]]:
+def compute_grade(
+    findings: List[Dict[str, Any]],
+    incomplete_pillars: Optional[List[str]] = None,
+) -> Tuple[str, Dict[str, int]]:
     counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "INFO": 0}
     for f in findings:
         sev = f.get("severity", "INFO")
         counts[sev] = counts.get(sev, 0) + 1
     if counts["CRITICAL"] > 0:
         grade = "F"
+    elif incomplete_pillars:
+        # Never award a passing letter grade (especially A) when a core verification pillar was skipped.
+        grade = "INCOMPLETE"
     elif counts["HIGH"] >= 3:
         grade = "D"
     elif counts["HIGH"] >= 1:
@@ -1137,11 +1309,13 @@ def main() -> int:
     p_bi.add_argument("--output", type=Path, required=True, help="Output JSON report path")
 
     # diff
-    p_df = sub.add_parser("diff", help="Run differential equivalence and latency/size overhead checks")
+    p_df = sub.add_parser("diff", help="Run strict byte-exact differential equivalence and latency/size overhead checks")
     p_df.add_argument("--unprotected", type=Path, required=True, help="Baseline unprotected binary")
     p_df.add_argument("--protected", type=Path, required=True, help="Protected/obfuscated binary")
     p_df.add_argument("--cases", type=Path, required=True, help="JSON file of test cases: [{\"name\": ..., \"args\": [...]}]")
     p_df.add_argument("--iters", type=int, required=True, help="Timing iterations on first test case (e.g., 10)")
+    p_df.add_argument("--ignore-stderr", action="store_true", help="Opt-in: ignore stderr differences (default: strict byte-exact stderr match)")
+    p_df.add_argument("--strip-whitespace", action="store_true", help="Opt-in: strip leading/trailing whitespace before comparing streams (default: strict byte-exact)")
     p_df.add_argument("--output", type=Path, required=True, help="Output JSON report path")
 
     # claims
@@ -1159,6 +1333,8 @@ def main() -> int:
     p_fu.add_argument("--unprotected", type=Path, default=None, help="Optional baseline unprotected binary for differential check")
     p_fu.add_argument("--cases", type=Path, default=None, help="Optional JSON test cases file (required if --unprotected is set)")
     p_fu.add_argument("--iters", type=int, default=5, help="Timing iterations for differential benchmark (default: 5)")
+    p_fu.add_argument("--ignore-stderr", action="store_true", help="Opt-in: ignore stderr differences during diff check")
+    p_fu.add_argument("--strip-whitespace", action="store_true", help="Opt-in: strip leading/trailing whitespace during diff check")
     p_fu.add_argument("--docs", type=str, default="", help="Optional comma-separated documentation files for Truth-vs-Claims audit")
 
     args = parser.parse_args()
@@ -1180,10 +1356,11 @@ def main() -> int:
 
         if args.command == "disasm":
             res = audit_disasm(args.binary, args.max_insns)
-            grade, counts = compute_grade(res["findings"])
-            payload = {"area_version": VERSION, "command": "disasm", "perimeter_grade": grade, "severity_counts": counts, "disasm": res}
+            inc = ["disasm"] if res.get("status") == "SKIP" else []
+            grade, counts = compute_grade(res["findings"], incomplete_pillars=inc)
+            payload = {"area_version": VERSION, "command": "disasm", "perimeter_grade": grade, "incomplete_pillars": inc, "severity_counts": counts, "disasm": res}
             write_json_report(args.output, payload)
-            print(f"[AREA disasm] Grade={grade} | Arch={res.get('arch')} | Scanned={res.get('scanned_instructions', 0)} | {counts} | Report: {args.output}")
+            print(f"[AREA disasm] Grade={grade} | Status={res.get('status')} | Arch={res.get('arch')} | Scanned={res.get('scanned_instructions', 0)} | {counts} | Report: {args.output}")
             return 0
 
         if args.command == "binding":
@@ -1198,7 +1375,14 @@ def main() -> int:
             if not args.unprotected.is_file() or not args.protected.is_file() or not args.cases.is_file():
                 print("Error: --unprotected, --protected, and --cases must all be existing files.", file=sys.stderr)
                 return 1
-            res = audit_diff(args.unprotected, args.protected, args.cases, args.iters)
+            res = audit_diff(
+                args.unprotected,
+                args.protected,
+                args.cases,
+                args.iters,
+                ignore_stderr=args.ignore_stderr,
+                strip_whitespace=args.strip_whitespace,
+            )
             grade, counts = compute_grade(res["findings"])
             payload = {"area_version": VERSION, "command": "diff", "perimeter_grade": grade, "severity_counts": counts, "diff": res}
             write_json_report(args.output, payload)
@@ -1224,6 +1408,12 @@ def main() -> int:
             da = audit_disasm(args.binary, args.max_insns)
             bi = audit_binding(args.binary)
 
+            incomplete_pillars: List[str] = []
+            if da.get("status") == "SKIP":
+                incomplete_pillars.append("disasm")
+            if st.get("symbols", {}).get("status") == "SKIP":
+                incomplete_pillars.append("stealth.symbols")
+
             combined: Dict[str, Any] = {
                 "area_version": VERSION,
                 "command": "full",
@@ -1235,7 +1425,14 @@ def main() -> int:
             all_findings = list(st["findings"]) + list(da["findings"]) + list(bi["findings"])
 
             if args.unprotected and args.cases:
-                df = audit_diff(args.unprotected, args.binary, args.cases, args.iters)
+                df = audit_diff(
+                    args.unprotected,
+                    args.binary,
+                    args.cases,
+                    args.iters,
+                    ignore_stderr=args.ignore_stderr,
+                    strip_whitespace=args.strip_whitespace,
+                )
                 combined["diff"] = df
                 all_findings.extend(df["findings"])
             elif args.unprotected or args.cases:
@@ -1248,8 +1445,9 @@ def main() -> int:
                 combined["claims"] = cl
                 all_findings.extend(cl["findings"])
 
-            grade, counts = compute_grade(all_findings)
+            grade, counts = compute_grade(all_findings, incomplete_pillars=incomplete_pillars)
             combined["perimeter_grade"] = grade
+            combined["incomplete_pillars"] = incomplete_pillars
             combined["severity_counts"] = counts
             combined["all_findings"] = all_findings
             write_json_report(args.output, combined)

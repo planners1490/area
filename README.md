@@ -36,8 +36,10 @@ Source-level obfuscation macros and compiler flags frequently fail silently in t
 | **1. Stealth & Fingerprints** | `stealth` | Symbol leaks (`nm`/`readelf`), plaintext obfuscator/VM hints, `/rustc/`·`.llvm.`·`RUST_BACKTRACE` fingerprints, build-host paths, `.text` size, and block/overall Shannon entropy. |
 | **2. Disassembly Hardening** | `disasm` | Real ARM64 & x86_64 disassembly (`llvm-objdump`/`objdump`/`otool`) checks for LLVM constant folding (`mov/movk -> eor`, `movabs -> xor`), `black_box` stack-spill bloat, MBA interleaving density, indirect dispatch counts, and patchable branch-and-exit anti-debug checks. |
 | **3. Binding & Portability** | `binding` | Code signing (`codesign`), macOS Hardened Runtime (`runtime`) / Linux ELF `NX` & `RELRO`, Gatekeeper quarantine (`xattr`), and hardware-binding portability risk (host-locked SEP UID vs. portable envelope). |
-| **4. Differential Verification** | `diff` | Runs unprotected vs. protected binaries across JSON test vectors to prove exact stdout & exit-code semantic equivalence while measuring binary size & wall-clock latency overhead. |
+| **4. Differential Verification** | `diff` | Runs unprotected vs. protected binaries across JSON test vectors to enforce **strict byte-for-byte `returncode`, `stdout`, and `stderr` equivalence** (optional `--ignore-stderr` / `--strip-whitespace`) while measuring size & latency overhead. |
 | **5. Truth-vs-Claims Audit** | `claims` | Cross-checks `README.md`, `docs/index.html`, and release notes against actual binary audit JSON to flag unscoped `"Zero-Key"` claims, `"0 leaks"` contradictions, and cross-doc benchmark drift. |
+
+> **Fail-Closed Grading (`v1.0.1`)**: Non-binary, empty, zero-filled, or un-disassemblable files always receive `CRITICAL` (`Grade F`). If a required host tool is missing and a core pillar is skipped, `AREA` reports `INCOMPLETE` instead of awarding a passing grade (`A`–`D`). Run the regression suite anytime via `python3 -m unittest discover -s tests -v`.
 
 ---
 
